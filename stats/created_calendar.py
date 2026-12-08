@@ -4,10 +4,11 @@ import gzip
 import json
 import math
 import re
+import sys
 from collections import Counter
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Dict, Iterable, Tuple
 from urllib.parse import quote
 
 import matplotlib.colors as mcolors
@@ -48,6 +49,27 @@ def iter_records(path: Path):
                 yield json.loads(line)
             except json.JSONDecodeError:
                 continue
+
+
+def iter_records_merged(paths: list[Path]):
+    """Iterátor přes záznamy z více JSONL souborů, deduplikovaný podle ``id``.
+
+    Soubory se čtou v pořadí, v jakém jsou předány, a **první** výskyt daného
+    ``id`` vyhrává.  Legacy snapshot se tak předává jako první, aby si záznamy
+    zachovaly původní ``created`` i poté, co je NMA migrace přepsala.
+    """
+    seen: set[str] = set()
+    for path in paths:
+        if not path.exists():
+            print(f"[warn] chybí vstup, přeskakuji: {path}", file=sys.stderr)
+            continue
+        for rec in iter_records(path):
+            rid = rec.get("id")
+            if rid is not None:
+                if rid in seen:
+                    continue
+                seen.add(rid)
+            yield rec
 
 
 def parse_created(rec: dict) -> date | None:
@@ -93,17 +115,20 @@ def get_publication_year(rec: dict) -> int | None:
 
 
 def collect_counts(
-    path: Path,
+    records: Iterable[dict],
     start_date: date,
     end_date: date,
     pub_year_min: int = 2016,
-    pub_year_max: int = 2025,
+    pub_year_max: int | None = None,
 ) -> Tuple[Dict[date, int], Dict[date, int]]:
     """Spočítá denní počty created pro všechny a pro roky publikace v intervalu."""
+    if pub_year_max is None:
+        pub_year_max = date.today().year
+
     counts_all: Counter[date] = Counter()
     counts_pub: Counter[date] = Counter()
 
-    for rec in iter_records(path):
+    for rec in records:
         d = parse_created(rec)
         if not d:
             continue
@@ -132,16 +157,15 @@ def compute_scale(
     counts: Dict[date, int],
     start_date: date,
     end_date: date,
-    ignore_for_scale: date | None = None,
+    ignore_for_scale: set[date] | None = None,
 ) -> Tuple[int, int]:
-    """Najde min/max pro škálu, s možností ignorovat jeden den."""
+    """Najde min/max pro škálu, s možností ignorovat vybrané dny."""
+    ignore = ignore_for_scale or set()
     vals = []
     cur = start_date
     while cur <= end_date:
-        if ignore_for_scale is not None and cur == ignore_for_scale:
-            cur += timedelta(days=1)
-            continue
-        vals.append(counts.get(cur, 0))
+        if cur not in ignore:
+            vals.append(counts.get(cur, 0))
         cur += timedelta(days=1)
 
     vals = [v for v in vals if v is not None]
@@ -179,7 +203,7 @@ def save_calendar_png(
     end_date: date,
     title: str,
     png_path: Path,
-    ignore_for_scale: date | None = None,
+    ignore_for_scale: set[date] | None = None,
 ):
     """Uloží heatmap kalendář jako PNG do dané cesty."""
     png_path.parent.mkdir(parents=True, exist_ok=True)
@@ -267,14 +291,18 @@ def generate_html(
     summary_from: date,
     html_out: Path,
     nma_search_base: str,
+    pub_year_min: int,
+    pub_year_max: int,
     png_all: str | None = None,
     png_pub: str | None = None,
-    ignore_for_scale: date | None = None,
+    ignore_for_scale: set[date] | None = None,
+    notes: list[str] | None = None,
 ):
     """
-    Vygeneruje HTML stránku se dvěma kalendáři (vše / 2016–2025)
+    Vygeneruje HTML stránku se dvěma kalendáři (vše / roky publikace)
     a případně odkazy na PNG grafy.
     """
+    pub_range = f"{pub_year_min}–{pub_year_max}"
 
     def section_calendar(kind: str, counts: Dict[date, int], filter_query: str | None):
         # součet všech záznamů v dané větvi
@@ -284,7 +312,7 @@ def generate_html(
         elif kind == "pub":
             heading = (
                 "Jen záznamy s rokem zveřejnění (metadata.publication_date) "
-                f"2016–2025, celkový počet: {format_int_cz(total)}"
+                f"{pub_range}, celkový počet: {format_int_cz(total)}"
             )
         else:
             heading = f"{kind}, celkový počet: {format_int_cz(total)}"
@@ -344,7 +372,7 @@ def generate_html(
             "</section>\n"
         )
 
-    updated = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
+    updated = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
     extra_png_section = ""
     png_items = []
@@ -354,7 +382,8 @@ def generate_html(
         )
     if png_pub:
         png_items.append(
-            f'<li><a href="{png_pub}">PNG: jen metadata.publication_date 2016–2025</a></li>'
+            f'<li><a href="{png_pub}">PNG: jen metadata.publication_date '
+            f"{pub_range}</a></li>"
         )
     if png_items:
         links_html = "\n      ".join(png_items)
@@ -363,6 +392,18 @@ def generate_html(
             "  <h2>Obrázky ke stažení</h2>\n"
             "  <ul>\n"
             f"      {links_html}\n"
+            "  </ul>\n"
+            "</section>\n"
+        )
+
+    notes_section = ""
+    if notes:
+        items = "\n".join(f"      <li>{n}</li>" for n in notes)
+        notes_section = (
+            '<section class="notes">\n'
+            "  <h2>Poznámky k datům</h2>\n"
+            "  <ul>\n"
+            f"{items}\n"
             "  </ul>\n"
             "</section>\n"
         )
@@ -511,6 +552,31 @@ def generate_html(
       padding-left: 1.2rem;
     }}
 
+    .notes {{
+      margin-top: 1.5rem;
+      padding: 0.8rem 1rem;
+      background: #fbfbfb;
+      border-left: 3px solid {EOSC_GREEN};
+      border-radius: 4px;
+      font-size: 0.85rem;
+      color: var(--text-muted);
+    }}
+
+    .notes h2 {{
+      margin: 0 0 0.4rem 0;
+      font-size: 0.95rem;
+      color: var(--text-main);
+    }}
+
+    .notes ul {{
+      margin: 0;
+      padding-left: 1.2rem;
+    }}
+
+    .notes li {{
+      margin-bottom: 0.3rem;
+    }}
+
     @media (max-width: 700px) {{
       .page {{
         margin: 0.5rem;
@@ -541,9 +607,12 @@ def generate_html(
 
     {section_calendar("pub",
                       counts_pub,
-                      "metadata.publication_date:[2016-01-01 TO 2025-12-31]")}
+                      f"metadata.publication_date:[{pub_year_min}-01-01 "
+                      f"TO {pub_year_max}-12-31]")}
 
     {extra_png_section}
+
+    {notes_section}
 
     <p class="meta">
       Data: JSONL sklizeň z <a href="https://nma.eosc.cz" target="_blank" rel="noopener">NMA</a>.
@@ -564,19 +633,18 @@ def write_summaries(
     counts_pub: Dict[date, int],
     summary_from: date,
     stats_dir: Path,
+    pub_year_min: int,
+    pub_year_max: int,
 ):
     stats_dir.mkdir(parents=True, exist_ok=True)
 
-    # uklidíme staré soubory pro 2021–2025, pokud ještě existují
-    for old_name in [
-        "created_counts_pub_2021_2025.csv",
-        "created_counts_pub_2021_2025.json",
-    ]:
-        old_path = stats_dir / old_name
-        try:
-            old_path.unlink()
-        except FileNotFoundError:
-            pass
+    # uklidíme staré soubory s jiným rozsahem let, pokud ještě existují
+    for pattern in ("created_counts_pub_*.csv", "created_counts_pub_*.json"):
+        for old_path in stats_dir.glob(pattern):
+            try:
+                old_path.unlink()
+            except FileNotFoundError:
+                pass
 
     def to_lines(counts: Dict[date, int]):
         for d in sorted(counts.keys()):
@@ -584,15 +652,15 @@ def write_summaries(
                 continue
             yield d, counts[d]
 
+    pub_stem = f"created_counts_pub_{pub_year_min}_{pub_year_max}"
+
     # CSV
     with open(stats_dir / "created_counts_all.csv", "w", encoding="utf-8") as f:
         f.write("date,created_count\n")
         for d, cnt in to_lines(counts_all):
             f.write(f"{d.isoformat()},{cnt}\n")
 
-    with open(
-        stats_dir / "created_counts_pub_2016_2025.csv", "w", encoding="utf-8"
-    ) as f:
+    with open(stats_dir / f"{pub_stem}.csv", "w", encoding="utf-8") as f:
         f.write("date,created_count\n")
         for d, cnt in to_lines(counts_pub):
             f.write(f"{d.isoformat()},{cnt}\n")
@@ -610,9 +678,7 @@ def write_summaries(
     with open(stats_dir / "created_counts_all.json", "w", encoding="utf-8") as f:
         json.dump(json_all, f, ensure_ascii=False, indent=2)
 
-    with open(
-        stats_dir / "created_counts_pub_2016_2025.json", "w", encoding="utf-8"
-    ) as f:
+    with open(stats_dir / f"{pub_stem}.json", "w", encoding="utf-8") as f:
         json.dump(json_pub, f, ensure_ascii=False, indent=2)
 
 
@@ -627,27 +693,60 @@ def parse_args():
         "--in",
         dest="input",
         required=True,
-        help="Vstupní JSONL soubor (může být .gz).",
+        nargs="+",
+        help="Vstupní JSONL soubor(y) (mohou být .gz). První výskyt id vyhrává.",
+    )
+    ap.add_argument(
+        "--legacy-in",
+        dest="legacy_input",
+        nargs="*",
+        default=[],
+        help="Legacy snapshot(y) čtené jako první – zachovají původní created.",
     )
     ap.add_argument(
         "--start-date",
-        required=True,
-        help="Počáteční datum (YYYY-MM-DD) – začátek kalendáře.",
+        default=None,
+        help="Počáteční datum (YYYY-MM-DD). Default: nejstarší created v datech.",
     )
     ap.add_argument(
         "--end-date",
-        required=True,
-        help="Koncové datum (YYYY-MM-DD) – konec kalendáře.",
+        default=None,
+        help="Koncové datum (YYYY-MM-DD). Default: dnešní datum UTC.",
     )
     ap.add_argument(
         "--summary-from",
-        required=True,
-        help="Od kterého dne zapisovat textové souhrny (YYYY-MM-DD).",
+        default=None,
+        help="Od kterého dne zapisovat textové souhrny (YYYY-MM-DD). "
+             "Default: stejné jako --start-date.",
     )
     ap.add_argument(
         "--html-out",
         required=True,
         help="Cesta k výstupnímu HTML souboru (např. docs/index.html).",
+    )
+    ap.add_argument(
+        "--stats-dir",
+        default=None,
+        help="Adresář pro CSV/JSON souhrny. Default: stats/ vedle tohoto skriptu.",
+    )
+    ap.add_argument(
+        "--pub-year-min",
+        type=int,
+        default=2016,
+        help="Nejnižší rok publication_date pro druhou větev (default 2016).",
+    )
+    ap.add_argument(
+        "--pub-year-max",
+        type=int,
+        default=None,
+        help="Nejvyšší rok publication_date. Default: aktuální rok.",
+    )
+    ap.add_argument(
+        "--ignore-for-scale",
+        nargs="*",
+        default=None,
+        help="Dny (YYYY-MM-DD), které se ignorují při výpočtu barvové škály. "
+             "Default: 2026-01-16 a 2026-10-27 (load spike a migrace NMA).",
     )
     ap.add_argument(
         "--nma-search-base",
@@ -657,41 +756,69 @@ def parse_args():
     return ap.parse_args()
 
 
+DEFAULT_IGNORE_FOR_SCALE = ("2026-01-16", "2026-10-27")
+
+
 def main():
     args = parse_args()
 
-    input_path = Path(args.input)
     html_out = Path(args.html_out)
-    stats_dir = Path("stats")
+    stats_dir = (Path(args.stats_dir) if args.stats_dir
+                 else Path(__file__).resolve().parent)
 
-    start_date = date.fromisoformat(args.start_date)
-    end_date = date.fromisoformat(args.end_date)
-    summary_from = date.fromisoformat(args.summary_from)
+    pub_year_min = args.pub_year_min
+    pub_year_max = args.pub_year_max or date.today().year
 
-    # den, který ignorujeme v barvové škále (16. 1. 2026)
-    ignore_for_scale = date(2026, 1, 16)
+    # Legacy snapshoty se čtou první, aby si záznamy zachovaly původní created.
+    input_paths = [Path(p) for p in args.legacy_input + args.input]
+    records = list(iter_records_merged(input_paths))
+    if not records:
+        raise SystemExit("[fatal] žádné záznamy na vstupu")
 
-    counts_all, counts_pub = collect_counts(input_path, start_date, end_date)
+    created_dates = [d for d in (parse_created(r) for r in records) if d]
+    if not created_dates:
+        raise SystemExit("[fatal] žádný záznam nemá parsovatelné pole created")
+
+    start_date = (date.fromisoformat(args.start_date) if args.start_date
+                  else min(created_dates))
+    end_date = (date.fromisoformat(args.end_date) if args.end_date
+                else datetime.now(timezone.utc).date())
+    summary_from = (date.fromisoformat(args.summary_from) if args.summary_from
+                    else start_date)
+
+    ignore_raw = (args.ignore_for_scale if args.ignore_for_scale is not None
+                  else DEFAULT_IGNORE_FOR_SCALE)
+    ignore_for_scale = {date.fromisoformat(d) for d in ignore_raw}
+
+    print(f"[info] {len(records)} záznamů, kalendář {start_date}..{end_date}, "
+          f"publication_date {pub_year_min}–{pub_year_max}")
+
+    counts_all, counts_pub = collect_counts(
+        records, start_date, end_date,
+        pub_year_min=pub_year_min, pub_year_max=pub_year_max,
+    )
 
     # součty pro popis
     total_all = sum(counts_all.values())
     total_pub = sum(counts_pub.values())
 
     # textové výstupy
-    write_summaries(counts_all, counts_pub, summary_from, stats_dir)
+    write_summaries(counts_all, counts_pub, summary_from, stats_dir,
+                    pub_year_min, pub_year_max)
 
     # PNG do stejného adresáře jako HTML => docs/
     out_dir = html_out.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
 
-    # uklidíme starý PNG pro 2021–2025, pokud existuje
-    old_png_pub = out_dir / "calendar_created_pub_2021_2025.png"
-    try:
-        old_png_pub.unlink()
-    except FileNotFoundError:
-        pass
+    # uklidíme staré PNG s jiným rozsahem let, pokud existují
+    for old_png in out_dir.glob("calendar_created_pub_*.png"):
+        try:
+            old_png.unlink()
+        except FileNotFoundError:
+            pass
 
     png_all_path = out_dir / "calendar_created_all.png"
-    png_pub_path = out_dir / "calendar_created_pub_2016_2025.png"
+    png_pub_path = out_dir / f"calendar_created_pub_{pub_year_min}_{pub_year_max}.png"
 
     save_calendar_png(
         counts_all,
@@ -705,11 +832,14 @@ def main():
         counts_pub,
         start_date,
         end_date,
-        "Jen záznamy s rokem zveřejnění (metadata.publication_date) 2016–2025, "
+        "Jen záznamy s rokem zveřejnění (metadata.publication_date) "
+        f"{pub_year_min}–{pub_year_max}, "
         f"celkový počet: {format_int_cz(total_pub)}",
         png_pub_path,
         ignore_for_scale=ignore_for_scale,
     )
+
+    notes = build_notes(records, ignore_for_scale, start_date, end_date)
 
     # HTML (klikací kalendář) + odkazy na PNG
     generate_html(
@@ -720,10 +850,59 @@ def main():
         summary_from,
         html_out,
         nma_search_base=args.nma_search_base,
+        pub_year_min=pub_year_min,
+        pub_year_max=pub_year_max,
         png_all=png_all_path.name,
         png_pub=png_pub_path.name,
         ignore_for_scale=ignore_for_scale,
+        notes=notes,
     )
+
+
+def build_notes(
+    records: list[dict],
+    ignore_for_scale: set[date],
+    start_date: date,
+    end_date: date,
+) -> list[str]:
+    """Sestaví poznámky k datům: load spiky a vysvětlení mezer."""
+    notes: list[str] = []
+
+    per_day: Counter[date] = Counter()
+    for rec in records:
+        d = parse_created(rec)
+        if d and start_date <= d <= end_date:
+            per_day[d] += 1
+
+    for spike in sorted(ignore_for_scale):
+        cnt = per_day.get(spike, 0)
+        if cnt:
+            notes.append(
+                f"<strong>{spike.isoformat()}</strong>: {format_int_cz(cnt)} záznamů "
+                "v jeden den – hromadný import / migrace, nikoli běžný denní přírůstek. "
+                "Den je proto vynechán z výpočtu barvové škály."
+            )
+
+    # Dlouhé mezery bez jediného záznamu (> 14 dní) vypíšeme, aby nevypadaly
+    # jako výpadek sklizně.
+    gap_start = None
+    cur = start_date
+    while cur <= end_date + timedelta(days=1):
+        empty = cur <= end_date and per_day.get(cur, 0) == 0
+        if empty and gap_start is None:
+            gap_start = cur
+        elif not empty and gap_start is not None:
+            length = (cur - gap_start).days
+            if length >= 14:
+                notes.append(
+                    f"<strong>{gap_start.isoformat()} – "
+                    f"{(cur - timedelta(days=1)).isoformat()}</strong>: "
+                    f"{length} dní bez nových záznamů."
+                )
+            gap_start = None
+        cur += timedelta(days=1)
+
+    return notes
 
 
 if __name__ == "__main__":

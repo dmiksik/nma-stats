@@ -27,28 +27,34 @@ jobs:
           pip install matplotlib requests
 
       - name: Harvest fresh NMA records
+        timeout-minutes: 30
         run: |
           mkdir -p records
-          # začneme čistě – smažeme starý soubor i checkpoint z předchozího běhu
-          rm -f records/nma_records.jsonl records/nma_records.jsonl.gz nma_checkpoint.json
+          # začneme čistě – smažeme starý soubor z předchozího běhu
+          rm -f records/nma_records.jsonl records/nma_records.jsonl.gz
 
+          # NMA má víc záznamů, než je InvenioRDM limit pro hluboké stránkování
+          # (10 000), takže skript dělí dotaz podle `created` na okna.
           python nma-harvest.py \
             --base-url https://nma.eosc.cz/api/records \
             --out records/nma_records.jsonl.gz \
-            --checkpoint nma_checkpoint.json \
-            --size 50 \
+            --size 100 \
             --sort oldest \
+            --since 2000-01-01 \
+            --max-window 9000 \
+            --max-retries 5 \
             --min-delay 0.5 \
             --max-delay 1.5
 
       - name: Generate stats & calendar
         run: |
           mkdir -p docs
+          # Legacy snapshot drží záznamy s původním `created` z doby před migrací
+          # NMA (2026-10-27), která přepsala datum u všech záznamů.
           python stats/created_calendar.py \
+            --legacy-in records/nma_records_legacy.jsonl.gz \
             --in records/nma_records.jsonl.gz \
-            --start-date 2026-01-12 \
-            --summary-from 2026-01-16 \
-            --end-date $(date -u +%Y-%m-%d) \
+            --ignore-for-scale 2026-01-16 2026-10-27 \
             --html-out docs/index.html
 
       - name: Commit and push updated stats
@@ -59,10 +65,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           # Přidej to, co chceš mít verzované:
-          git add docs/index.html
-          git add docs/*.png
-
-          # Pokud chceš mít v historii i sklizená data, odkomentuj:
+          git add docs/
           git add records/*.jsonl.gz
           git add stats/*.csv
           git add stats/*.json
